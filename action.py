@@ -74,6 +74,9 @@ def generate_ena_accession_numbers(smi, ref_code, df_run_info, endpoint):
     if not (df_measured is None or df_observatory is None or df_sampling is None or df_governance is None):
         submission = get_submission_xml()
         sample = get_sample_xml(smi, ref_code, habitat, df_measured, df_observatory, df_sampling, df_sequencing)
+        # HI ADDITION: get_sample_xml returns None when the sample can't be built (e.g. invalid tax_id)
+        if sample is None:
+            return None
         ean_sample, an_biosamples = get_ean_from_ebi(smi, ref_code, sample, submission, endpoint)
         ean_project = df_governance["ENA_accession_number_project"].iloc[0]
         ean_umbrella = df_governance["ENA_accession_number_umbrella"].iloc[0]
@@ -103,7 +106,16 @@ def get_submission_xml():
 
 def get_sample_xml(smi, ref_code, habitat, df_measured, df_observatory, df_sampling, df_sequencing):
     df_sampling = df_sampling.copy()
-    df_sampling["elevation"] = "0"
+    # HI FIX: EMO-BON doesn't record elevation, but ENA requires it for sediment (#8)
+    df_sampling["elevation"] = "not applicable"
+    # HI FIX: skip only this sample if tax_id is empty or not a link ending in "=<number>" (#11)
+    try:
+        tax_id = str(df_sampling["tax_id"].iloc[0]).split("=")[1].strip()
+        if not tax_id.isdigit():
+            raise ValueError
+    except (IndexError, ValueError):
+        logger.error(f"Invalid tax_id for {smi} ({ref_code}): '{df_sampling['tax_id'].iloc[0]}' | sample skipped")
+        return None
     sample_set = et.Element("SAMPLE_SET")
     sample = et.SubElement(sample_set, "SAMPLE")
     sample.attrib["alias"] = ref_code
@@ -111,7 +123,7 @@ def get_sample_xml(smi, ref_code, habitat, df_measured, df_observatory, df_sampl
     title.text = smi
     sample_name = et.SubElement(sample, "SAMPLE_NAME")
     taxon_id = et.SubElement(sample_name, "TAXON_ID")
-    taxon_id.text = str(df_sampling["tax_id"].iloc[0].split("=")[1])
+    taxon_id.text = tax_id
     scientific_name = et.SubElement(sample_name, "SCIENTIFIC_NAME")
     scientific_name.text = df_sampling["scientific_name"].iloc[0]
     sample_description = et.SubElement(sample, "DESCRIPTION")
@@ -137,12 +149,14 @@ def get_sample_xml(smi, ref_code, habitat, df_measured, df_observatory, df_sampl
         value = str(sheet2df[row["EMO_BON_sheet"]][row["EMO_BON_term"]].iloc[0])
         units = row["units"]
         if pd.isna(units): units = None
-        if tag == "sequence quality check": value = "manual"  # TODO get this sorted out in QC
         if tag == "tidal stage" and value == "ebb_tide": value = "low"  # TODO get this sorted out in QC
         if tag == "tidal stage" and value == "flood_tide": value = "high"  # TODO get this sorted out in QC
         if tag == "tidal stage" and value == "low_tide": value = "low"  # TODO get this sorted out in QC
         if tag == "tidal stage" and value == "high_tide": value = "high"  # TODO get this sorted out in QC
         if tag == "tidal stage" and value == "no_tide": value = ""  # TODO get this sorted out in QC
+        # HI FIX: ENA only accepts numbers, so limit values like <0.01 are not sent (#3)
+        if value.strip().startswith(("<", ">")):
+            continue
         if not value in ("", "NA", "nan"):
             add_attribute(sample_attributes, tag, value, units)
 
